@@ -54,6 +54,9 @@ class CaptureService : Service() {
     private val processing = AtomicBoolean(false)
     private var lastFrameAt = 0L
     private var arenaWasDetected = false
+    private var matchStarted = false
+    private var matchClock: MatchClockReader? = null
+    private var lastElapsedSeconds = -1
     private val tracker = ElixirTracker()
     private val playTracker = ArenaPlayTracker()
     private val uiHandler = Handler()
@@ -107,7 +110,8 @@ class CaptureService : Service() {
         worker?.post {
             try {
                 detector = ArenaDetector(this)
-                updateDetectionStatus("AI 준비 완료 · 경기장 화면을 찾는 중")
+                matchClock = MatchClockReader()
+                updateDetectionStatus("AI·타이머 OCR 준비 완료 · 경기 화면 대기 중")
             } catch (error: Exception) {
                 updateDetectionStatus("모델 준비 실패: ${error.javaClass.simpleName}")
             }
@@ -144,16 +148,29 @@ class CaptureService : Service() {
             }
             try {
                 val fullBitmap = imageToBitmap(image)
-                val arena = findArenaCrop(fullBitmap)
+                val elapsed = try { matchClock?.readElapsedSeconds(fullBitmap) } catch (_: Exception) { null }
+                if (elapsed != null) {
+                    if (!matchStarted) {
+                        tracker.startMatch(elapsed)
+                        playTracker.reset()
+                        matchStarted = true
+                    } else if (elapsed >= lastElapsedSeconds) {
+                        tracker.syncElapsedSeconds(elapsed)
+                    }
+                    lastElapsedSeconds = elapsed
+                    arenaWasDetected = true
+                }
+                val arena = if (elapsed != null) findArenaCrop(fullBitmap) else null
                 fullBitmap.recycle()
 
-                if (arena == null) {
+                if (elapsed == null) {
                     arenaWasDetected = false
-                    updateDetectionStatus("경기장 화면을 찾는 중 · 클래시 로얄 경기 화면을 열어주세요")
+                    updateDetectionStatus("경기 타이머를 찾는 중 · 경기 중 화면에서 분석하세요")
+                } else if (arena == null) {
+                    updateDetectionStatus("경기 타이머 인식됨 · 아레나 영역 준비 중")
                 } else {
                     if (!arenaWasDetected) {
                         arenaWasDetected = true
-                        tracker.reset(10.0)
                         playTracker.reset()
                     }
                     try {
@@ -165,17 +182,13 @@ class CaptureService : Service() {
                             // The opponent occupies the upper half of the arena-only crop.
                             val opponent = detections.filter { ((it.top + it.bottom) / 2f) < 0.52f }
                             val newPlays = playTracker.update(opponent, System.currentTimeMillis())
-                            newPlays.forEach { play ->
-                                val cost = CardCostMap.costFor(play.label)
-                                if (cost != null) tracker.onOpponentCardPlayed(cost)
-                            }
                             val summary = if (opponent.isEmpty()) {
-                                "경기장 감지됨 · 상대 유닛 탐색 중"
+                                "경기 타이머 동기화 · 상대 유닛 탐색 중"
                             } else {
                                 val labels = opponent.sortedByDescending { it.confidence }
                                     .take(5)
                                     .joinToString(", ") { "${it.label} ${(it.confidence * 100).toInt()}%" }
-                                "상대 진영 감지: $labels"
+                                "상대 진영 유닛: $labels · 카드 비용 미확정"
                             }
                             updateDetectionStatus(summary)
                         }
@@ -213,52 +226,11 @@ class CaptureService : Service() {
      * a floating/split window, as on the user's landscape tablet screenshot.
      */
     private fun findArenaCrop(source: Bitmap): Bitmap? {
-        val step = 4
-        val leftLimit = (source.width * 0.12f).toInt()
-        val rightLimit = (source.width * 0.96f).toInt()
-        val topLimit = (source.height * 0.03f).toInt()
-        val bottomLimit = (source.height * 0.88f).toInt()
-        var minX = source.width
-        var minY = source.height
-        var maxX = -1
-        var maxY = -1
-        var greenCount = 0
-
-        var y = topLimit
-        while (y < bottomLimit) {
-            var x = leftLimit
-            while (x < rightLimit) {
-                val color = source.getPixel(x, y)
-                val r = Color.red(color)
-                val g = Color.green(color)
-                val b = Color.blue(color)
-                if (g in 65..205 && r in 35..185 && b in 15..145 &&
-                    g > r * 1.16f && g > b * 1.22f
-                ) {
-                    minX = min(minX, x)
-                    maxX = max(maxX, x)
-                    minY = min(minY, y)
-                    maxY = max(maxY, y)
-                    greenCount++
-                }
-                x += step
-            }
-            y += step
-        }
-
-        if (greenCount < 450 || maxX <= minX || maxY <= minY) return null
-
-        val detectedWidth = maxX - minX + step
-        // Keep the horizontal bounds of the arena and expand vertically to the
-        // detector's 568:896 training aspect ratio.
-        val cropWidth = detectedWidth.coerceAtMost(source.width)
-        val cropHeight = (cropWidth / ARENA_RATIO).toInt().coerceAtMost(source.height)
-        val centerX = (minX + maxX) / 2
-        val centerY = (minY + maxY) / 2
-        val cropLeft = (centerX - cropWidth / 2).coerceIn(0, source.width - cropWidth)
-        val cropTop = (centerY - cropHeight / 2).coerceIn(0, source.height - cropHeight)
-        if (cropWidth < 180 || cropHeight < 300) return null
-        return Bitmap.createBitmap(source, cropLeft, cropTop, cropWidth, cropHeight)
+        // Crop by screen layout proportions, not arena color. The bottom card
+        // tray occupies roughly the last 22% in the supplied portrait layout.
+        val cropHeight = (source.height * 0.78f).toInt().coerceIn(1, source.height)
+        if (source.width < 240 || cropHeight < 360) return null
+        return Bitmap.createBitmap(source, 0, 0, source.width, cropHeight)
     }
 
     private fun updateDetectionStatus(message: String) {
@@ -337,9 +309,11 @@ class CaptureService : Service() {
             gravity = Gravity.CENTER
         }
         val reset = makeButton("경기 재설정") {
-            tracker.reset(10.0)
+            tracker.reset(5.0)
             playTracker.reset()
             arenaWasDetected = false
+            matchStarted = false
+            lastElapsedSeconds = -1
         }
         actions.addView(reset, LinearLayout.LayoutParams(0, dp(38), 1f))
         actions.addView(makeButton("분석 종료") { stopSelf() }, LinearLayout.LayoutParams(0, dp(38), 1f))
@@ -362,7 +336,7 @@ class CaptureService : Service() {
         val now = System.currentTimeMillis()
         val value = tracker.current(now)
         estimateView?.text = "상대 추정 엘릭서: %.1f / 10".format(value)
-        phaseView?.text = if (arenaWasDetected) "경기 화면 감지됨" else "경기장 탐색 중"
+        phaseView?.text = if (matchStarted) "경기 타이머 동기화 · ${tracker.phaseLabel(now)}" else "경기 시작 대기 중"
         val recent = tracker.recentPlays()
         historyView?.text = if (recent.isEmpty()) {
             "아직 확정된 카드 사용 기록 없음"
@@ -385,7 +359,7 @@ class CaptureService : Service() {
         virtualDisplay?.release()
         reader?.close()
         projection?.stop()
-        worker?.post { detector?.close(); detector = null }
+        worker?.post { detector?.close(); detector = null; matchClock?.close(); matchClock = null }
         workerThread?.quitSafely()
         super.onDestroy()
     }
