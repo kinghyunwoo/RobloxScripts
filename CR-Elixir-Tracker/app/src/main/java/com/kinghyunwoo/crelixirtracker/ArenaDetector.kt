@@ -11,10 +11,8 @@ import kotlin.math.min
 
 /**
  * On-device YOLOv8 arena detector.
- *
- * Input is an arena-only bitmap. The detector returns visible unit/effect
- * classes; translating a detected unit into a played card is a separate
- * tracking/deck-inference step and is intentionally not guessed here.
+ * Uses the same square letterbox preprocessing as Ultralytics instead of
+ * stretching the portrait arena crop into a square.
  */
 class ArenaDetector(context: Context) : AutoCloseable {
     data class Detection(
@@ -45,19 +43,27 @@ class ArenaDetector(context: Context) : AutoCloseable {
     }
 
     @Synchronized
-    fun detect(arenaBitmap: Bitmap, confidenceThreshold: Float = 0.35f): List<Detection> {
-        val scaled = Bitmap.createScaledBitmap(arenaBitmap, INPUT_SIZE, INPUT_SIZE, true)
-        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-        scaled.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
-        if (scaled !== arenaBitmap) scaled.recycle()
+    fun detect(arenaBitmap: Bitmap, confidenceThreshold: Float = 0.40f): List<Detection> {
+        val scale = min(INPUT_SIZE.toFloat() / arenaBitmap.width, INPUT_SIZE.toFloat() / arenaBitmap.height)
+        val resizedWidth = (arenaBitmap.width * scale).toInt().coerceAtLeast(1)
+        val resizedHeight = (arenaBitmap.height * scale).toInt().coerceAtLeast(1)
+        val padX = (INPUT_SIZE - resizedWidth) / 2
+        val padY = (INPUT_SIZE - resizedHeight) / 2
+        val resized = Bitmap.createScaledBitmap(arenaBitmap, resizedWidth, resizedHeight, true)
+        val pixels = IntArray(resizedWidth * resizedHeight)
+        resized.getPixels(pixels, 0, resizedWidth, 0, 0, resizedWidth, resizedHeight)
+        resized.recycle()
 
-        val input = FloatArray(3 * INPUT_SIZE * INPUT_SIZE)
         val plane = INPUT_SIZE * INPUT_SIZE
-        for (i in pixels.indices) {
-            val color = pixels[i]
-            input[i] = ((color shr 16) and 0xFF) / 255f
-            input[plane + i] = ((color shr 8) and 0xFF) / 255f
-            input[2 * plane + i] = (color and 0xFF) / 255f
+        val input = FloatArray(3 * plane) { 114f / 255f }
+        for (y in 0 until resizedHeight) {
+            for (x in 0 until resizedWidth) {
+                val color = pixels[y * resizedWidth + x]
+                val target = (y + padY) * INPUT_SIZE + x + padX
+                input[target] = ((color shr 16) and 0xFF) / 255f
+                input[plane + target] = ((color shr 8) and 0xFF) / 255f
+                input[2 * plane + target] = (color and 0xFF) / 255f
+            }
         }
 
         val tensor = OnnxTensor.createTensor(
@@ -94,10 +100,10 @@ class ArenaDetector(context: Context) : AutoCloseable {
                         Detection(
                             label = labels[bestClass],
                             confidence = bestScore,
-                            left = ((centerX - width / 2f) / INPUT_SIZE).coerceIn(0f, 1f),
-                            top = ((centerY - height / 2f) / INPUT_SIZE).coerceIn(0f, 1f),
-                            right = ((centerX + width / 2f) / INPUT_SIZE).coerceIn(0f, 1f),
-                            bottom = ((centerY + height / 2f) / INPUT_SIZE).coerceIn(0f, 1f)
+                            left = ((centerX - width / 2f - padX) / resizedWidth).coerceIn(0f, 1f),
+                            top = ((centerY - height / 2f - padY) / resizedHeight).coerceIn(0f, 1f),
+                            right = ((centerX + width / 2f - padX) / resizedWidth).coerceIn(0f, 1f),
+                            bottom = ((centerY + height / 2f - padY) / resizedHeight).coerceIn(0f, 1f)
                         )
                     )
                 }
@@ -108,8 +114,7 @@ class ArenaDetector(context: Context) : AutoCloseable {
 
     private fun classAwareNms(items: List<Detection>, threshold: Float): List<Detection> {
         val kept = ArrayList<Detection>()
-        val sorted = items.sortedByDescending { it.confidence }
-        for (candidate in sorted) {
+        for (candidate in items.sortedByDescending { it.confidence }) {
             val overlaps = kept.any { prior ->
                 prior.label == candidate.label && intersectionOverUnion(prior, candidate) > threshold
             }
