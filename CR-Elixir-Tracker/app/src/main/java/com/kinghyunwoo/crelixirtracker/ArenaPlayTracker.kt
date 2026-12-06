@@ -2,12 +2,13 @@ package com.kinghyunwoo.crelixirtracker
 
 /**
  * Converts successive arena detections into tentative card-play events.
- * A label is emitted only when it newly appears after a short re-arm window.
- * Multiple units of the same class in one frame count as one possible play.
+ * A label already visible when capture starts is treated as a baseline.
+ * It is considered new only after it has been absent for a short gap.
  */
 class ArenaPlayTracker {
     data class CandidatePlay(val label: String, val confidence: Float, val atMs: Long)
 
+    private val lastSeenAt = mutableMapOf<String, Long>()
     private val lastEmittedAt = mutableMapOf<String, Long>()
     private var hasBaseline = false
 
@@ -15,7 +16,8 @@ class ArenaPlayTracker {
     fun update(detections: List<ArenaDetector.Detection>, nowMs: Long): List<CandidatePlay> {
         val grouped = detections.groupBy { it.label }
         if (!hasBaseline) {
-            grouped.forEach { (label, items) ->
+            grouped.keys.forEach { label ->
+                lastSeenAt[label] = nowMs
                 lastEmittedAt[label] = nowMs
             }
             hasBaseline = true
@@ -25,22 +27,29 @@ class ArenaPlayTracker {
         val output = mutableListOf<CandidatePlay>()
         for ((label, items) in grouped) {
             val confidence = items.maxOfOrNull { it.confidence } ?: 0f
-            val previous = lastEmittedAt[label]
-            if (previous == null || nowMs - previous >= REARM_MS) {
+            val previousSeen = lastSeenAt[label]
+            val previousEmitted = lastEmittedAt[label]
+            val disappearedLongEnough = previousSeen == null || nowMs - previousSeen >= DISAPPEAR_GAP_MS
+            val rearmed = previousEmitted == null || nowMs - previousEmitted >= REARM_MS
+
+            if (disappearedLongEnough && rearmed) {
                 output.add(CandidatePlay(label, confidence, nowMs))
                 lastEmittedAt[label] = nowMs
             }
+            lastSeenAt[label] = nowMs
         }
         return output
     }
 
     @Synchronized
     fun reset() {
+        lastSeenAt.clear()
         lastEmittedAt.clear()
         hasBaseline = false
     }
 
     companion object {
-        private const val REARM_MS = 7_000L
+        private const val DISAPPEAR_GAP_MS = 2_200L
+        private const val REARM_MS = 6_000L
     }
 }
