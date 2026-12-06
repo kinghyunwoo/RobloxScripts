@@ -60,7 +60,14 @@ class MainActivity : Activity() {
             text = "분석 중지"
             setOnClickListener {
                 stopService(Intent(this@MainActivity, CaptureService::class.java))
-                status.text = "중지됨"
+                status.text = "분석이 중지되었습니다."
+            }
+        }
+        val exit = Button(this).apply {
+            text = "앱 종료"
+            setOnClickListener {
+                stopService(Intent(this@MainActivity, CaptureService::class.java))
+                finishAndRemoveTask()
             }
         }
         layout.addView(title)
@@ -68,6 +75,7 @@ class MainActivity : Activity() {
         layout.addView(overlay)
         layout.addView(start)
         layout.addView(stop)
+        layout.addView(exit)
         setContentView(layout)
     }
 
@@ -80,7 +88,7 @@ class MainActivity : Activity() {
                 putExtra(CaptureService.EXTRA_DATA, data)
             }
             startForegroundService(service)
-            status.text = "화면 캡처 시작됨. 카드 인식 기능은 아직 연결되지 않았습니다."
+            status.text = "화면 분석 실행 중 · 오버레이에서 분석 종료 가능"
         }
     }
 }
