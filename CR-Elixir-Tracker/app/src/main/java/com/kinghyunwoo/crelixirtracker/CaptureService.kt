@@ -7,15 +7,18 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.view.Gravity
 import android.view.WindowManager
@@ -23,6 +26,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.view.WindowManager.LayoutParams
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CaptureService : Service() {
     companion object {
@@ -30,6 +34,8 @@ class CaptureService : Service() {
         const val EXTRA_DATA = "projection_data"
         private const val CHANNEL = "cr_tracker_capture"
         private const val NOTIFICATION_ID = 41
+        private const val FRAME_INTERVAL_MS = 650L
+        private const val ARENA_RATIO = 568f / 896f
     }
 
     private var projection: MediaProjection? = null
@@ -39,12 +45,19 @@ class CaptureService : Service() {
     private var estimateView: TextView? = null
     private var phaseView: TextView? = null
     private var historyView: TextView? = null
+    private var detectionView: TextView? = null
+    private var detector: ArenaDetector? = null
+    private var workerThread: HandlerThread? = null
+    private var worker: Handler? = null
+    private val processing = AtomicBoolean(false)
+    private var lastFrameAt = 0L
     private val tracker = ElixirTracker()
+    private val playTracker = ArenaPlayTracker()
     private val uiHandler = Handler()
     private val refresh = object : Runnable {
         override fun run() {
             refreshOverlay()
-            uiHandler.postDelayed(this, 250L)
+            uiHandler.postDelayed(this, 500L)
         }
     }
 
@@ -52,7 +65,7 @@ class CaptureService : Service() {
         createNotificationChannel()
         val notification = Notification.Builder(this, CHANNEL)
             .setContentTitle("CR Elixir Tracker")
-            .setContentText("화면 캡처 및 엘릭서 추정 실행 중")
+            .setContentText("화면 분석 및 카드 감지 실행 중")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -79,10 +92,23 @@ class CaptureService : Service() {
     }
 
     private fun startCapture(resultCode: Int, data: Intent) {
+        if (projection != null) return
         val metrics = resources.displayMetrics
         val width = metrics.widthPixels
         val height = metrics.heightPixels
         val density = metrics.densityDpi
+
+        workerThread = HandlerThread("cr-vision-worker").also { it.start() }
+        worker = Handler(workerThread!!.looper)
+        worker?.post {
+            try {
+                detector = ArenaDetector(this)
+                updateDetectionStatus("AI 모델 준비 완료 · 전투 화면 대기 중")
+            } catch (error: Exception) {
+                updateDetectionStatus("모델 준비 실패: ${error.javaClass.simpleName}")
+            }
+        }
+
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projection = mgr.getMediaProjection(resultCode, data)
         projection?.registerCallback(object : MediaProjection.Callback() {
@@ -91,21 +117,93 @@ class CaptureService : Service() {
             }
         }, Handler(mainLooper))
 
-        reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         virtualDisplay = projection?.createVirtualDisplay(
             "CRTrackerDisplay", width, height, density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader?.surface, null, null
+            reader?.surface, null, worker
         )
         showOverlay()
         uiHandler.post(refresh)
 
-        // Frames are currently captured to keep the MediaProjection session alive.
-        // Automatic visual card recognition is not implemented in this build.
         reader?.setOnImageAvailableListener({ source ->
-            val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
-            image.close()
-        }, Handler(mainLooper))
+            val now = System.currentTimeMillis()
+            if (now - lastFrameAt < FRAME_INTERVAL_MS || !processing.compareAndSet(false, true)) {
+                val skipped = source.acquireLatestImage()
+                skipped?.close()
+                return@setOnImageAvailableListener
+            }
+            lastFrameAt = now
+            val image = source.acquireLatestImage()
+            if (image == null) {
+                processing.set(false)
+                return@setOnImageAvailableListener
+            }
+            try {
+                val fullBitmap = imageToBitmap(image)
+                val arena = cropArena(fullBitmap)
+                if (arena !== fullBitmap) fullBitmap.recycle()
+                try {
+                    val detections = detector?.detect(arena).orEmpty()
+                    val opponent = detections.filter { ((it.top + it.bottom) / 2f) < 0.52f }
+                    val newPlays = playTracker.update(opponent, System.currentTimeMillis())
+                    newPlays.forEach { play ->
+                        val cost = CardCostMap.costFor(play.label)
+                        if (cost != null) tracker.onOpponentCardPlayed(cost)
+                    }
+                    val summary = if (opponent.isEmpty()) {
+                        "상대 진영: 감지된 카드 없음"
+                    } else {
+                        val labels = opponent.map { it.label }.distinct().take(4)
+                        "감지: " + labels.joinToString(", ") +
+                            if (newPlays.isNotEmpty()) " · 새 카드 후보 ${newPlays.size}개" else ""
+                    }
+                    updateDetectionStatus(summary)
+                } finally {
+                    arena.recycle()
+                }
+            } catch (error: Exception) {
+                updateDetectionStatus("화면 분석 오류: ${error.javaClass.simpleName}")
+            } finally {
+                image.close()
+                processing.set(false)
+            }
+        }, worker)
+    }
+
+    private fun imageToBitmap(image: Image): Bitmap {
+        val plane = image.planes[0]
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val rowPadding = rowStride - pixelStride * image.width
+        val paddedWidth = image.width + rowPadding / pixelStride
+        val padded = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
+        buffer.rewind()
+        padded.copyPixelsFromBuffer(buffer)
+        val result = Bitmap.createBitmap(padded, 0, 0, image.width, image.height)
+        padded.recycle()
+        return result
+    }
+
+    /**
+     * The published detector was trained on a 568x896 arena-only crop.
+     * Center-crop the captured display to the same aspect ratio before inference.
+     */
+    private fun cropArena(source: Bitmap): Bitmap {
+        val targetRatio = ARENA_RATIO
+        val sourceRatio = source.width.toFloat() / source.height.toFloat()
+        return if (sourceRatio > targetRatio) {
+            val cropWidth = (source.height * targetRatio).toInt().coerceAtMost(source.width)
+            Bitmap.createBitmap(source, (source.width - cropWidth) / 2, 0, cropWidth, source.height)
+        } else {
+            val cropHeight = (source.width / targetRatio).toInt().coerceAtMost(source.height)
+            Bitmap.createBitmap(source, 0, (source.height - cropHeight) / 2, source.width, cropHeight)
+        }
+    }
+
+    private fun updateDetectionStatus(message: String) {
+        uiHandler.post { detectionView?.text = message }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -113,41 +211,25 @@ class CaptureService : Service() {
     private fun makeButton(label: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             text = label
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.rgb(91, 48, 133))
             isAllCaps = false
-            setPadding(dp(4), 0, dp(4), 0)
-            minWidth = dp(38)
-            minHeight = dp(40)
+            setPadding(dp(5), 0, dp(5), 0)
+            minWidth = dp(42)
+            minHeight = dp(38)
             setOnClickListener { onClick(); refreshOverlay() }
         }
     }
 
-    private fun addCostRow(parent: LinearLayout, costs: IntRange) {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        costs.forEach { cost ->
-            val button = makeButton("-$cost", { tracker.onOpponentCardPlayed(cost) })
-            val params = LinearLayout.LayoutParams(0, dp(42), 1f)
-            params.setMargins(dp(2), dp(2), dp(2), dp(2))
-            row.addView(button, params)
-        }
-        parent.addView(row)
-    }
-
     private fun showOverlay() {
-        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
             setBackgroundColor(0xEE21132F.toInt())
         }
-
         val title = TextView(this).apply {
-            text = "CR ELIXIR TRACKER"
+            text = "CR ELIXIR TRACKER · AI"
             textSize = 13f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
@@ -160,44 +242,50 @@ class CaptureService : Service() {
             setPadding(0, dp(5), 0, dp(3))
         }
         phaseView = TextView(this).apply {
-            text = "일반 엘릭서 x1"
+            text = "엘릭서 x1"
             textSize = 12f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
         }
+        detectionView = TextView(this).apply {
+            text = "AI 모델 불러오는 중..."
+            textSize = 11f
+            setTextColor(Color.rgb(180, 230, 255))
+            gravity = Gravity.CENTER
+            setPadding(dp(3), dp(5), dp(3), dp(5))
+        }
         historyView = TextView(this).apply {
-            text = "상대 카드 사용 비용을 눌러 기록하세요."
+            text = "카드 인식 결과가 여기에 표시됩니다."
             textSize = 11f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, dp(4))
         }
-
         panel.addView(title)
         panel.addView(estimateView)
         panel.addView(phaseView)
+        panel.addView(detectionView)
         panel.addView(historyView)
-        addCostRow(panel, 1..5)
-        addCostRow(panel, 6..9)
 
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        val undo = makeButton("되돌리기") { tracker.undoLastPlay() }
-        val reset = makeButton("초기화") { tracker.reset() }
-        actions.addView(undo, LinearLayout.LayoutParams(0, dp(40), 1f))
-        actions.addView(reset, LinearLayout.LayoutParams(0, dp(40), 1f))
+        val reset = makeButton("경기 재설정") {
+            tracker.reset()
+            playTracker.reset()
+        }
+        actions.addView(reset, LinearLayout.LayoutParams(0, dp(38), 1f))
         panel.addView(actions)
 
         val type = if (Build.VERSION.SDK_INT >= 26) LayoutParams.TYPE_APPLICATION_OVERLAY else LayoutParams.TYPE_PHONE
         val params = LayoutParams(
-            dp(270), LayoutParams.WRAP_CONTENT, type,
+            dp(280), LayoutParams.WRAP_CONTENT, type,
             LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.END; x = dp(12); y = dp(90) }
         try {
-            wm.addView(panel, params)
+            (getSystemService(WINDOW_SERVICE) as WindowManager).addView(panel, params)
             overlay = panel
         } catch (_: Exception) { }
         refreshOverlay()
@@ -215,13 +303,13 @@ class CaptureService : Service() {
         }
         val mm = matchTime / 60
         val ss = matchTime % 60
-        phaseView?.text = "${tracker.phaseLabel(now)}  ·  ${mm}:${ss.toString().padStart(2, '0')}"
+        phaseView?.text = "${tracker.phaseLabel(now)} · ${mm}:${ss.toString().padStart(2, '0')}"
         val recent = tracker.recentPlays()
         historyView?.text = if (recent.isEmpty()) {
-            "상대 카드 사용 비용을 눌러 기록하세요."
+            "아직 확정된 카드 사용 기록 없음"
         } else {
-            "최근 사용 비용: " + recent.joinToString(" → ") { it.cost.toString() } +
-                "   (총 ${tracker.totalPlays()}회)"
+            "자동 감지 비용: " + recent.joinToString(" → ") { it.cost.toString() } +
+                "  (총 ${tracker.totalPlays()}회)"
         }
     }
 
@@ -238,6 +326,8 @@ class CaptureService : Service() {
         virtualDisplay?.release()
         reader?.close()
         projection?.stop()
+        worker?.post { detector?.close(); detector = null }
+        workerThread?.quitSafely()
         super.onDestroy()
     }
 
