@@ -16,6 +16,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Download and export arena detector
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ultralytics==8.3.40" "onnx==1.17.0"
+          mkdir -p CR-Elixir-Tracker/build
+          curl -L --fail --retry 3 \
+            "https://huggingface.co/SudhishNeel/clash-royale-detector/resolve/main/v10/best.pt" \
+            -o CR-Elixir-Tracker/build/best.pt
+          python CR-Elixir-Tracker/tools/export_detector.py
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
