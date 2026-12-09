@@ -1,11 +1,6 @@
 name: Build Infinite Stairs APK
 
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - "InfiniteStairsBot/**"
-      - ".github/workflows/infinite-stairs-android.yml"
   workflow_dispatch:
 
 permissions:
