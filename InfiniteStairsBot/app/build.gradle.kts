@@ -6,11 +6,12 @@ android {
     namespace = "com.kinghyunwoo.infinitestairs"
     compileSdk = 35
     defaultConfig {
-        applicationId = "com.kinghyunwoo.infinitestairs"
+        // Separate install ID avoids conflicts with earlier test builds signed by a different CI key.
+        applicationId = "com.kinghyunwoo.infinitestairs.v2"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        targetSdk = 34
+        versionCode = 2
+        versionName = "1.0.1"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
