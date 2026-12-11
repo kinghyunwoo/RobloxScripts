@@ -130,8 +130,8 @@ GUI.Parent = PlayerGui
 
 local Main = Instance.new("Frame")
 Main.Name = "Main"
-Main.Size = UDim2.fromOffset(285, 190)
-Main.Position = UDim2.new(0.5, -142, 0.5, -95)
+Main.Size = UDim2.fromOffset(300, 205)
+Main.Position = UDim2.new(0.5, -150, 0.5, -102)
 Main.BackgroundColor3 = BG
 Main.BorderSizePixel = 0
 Main.Active = true
@@ -163,12 +163,12 @@ headerCorner.CornerRadius = UDim.new(0, 10)
 headerCorner.Parent = Header
 
 local Title = Instance.new("TextLabel")
-Title.Size = UDim2.new(1, -100, 1, 0)
+Title.Size = UDim2.new(1, -105, 1, 0)
 Title.Position = UDim2.fromOffset(12, 0)
 Title.BackgroundTransparency = 1
-Title.Text = "KINGHYUNWOO"
+Title.Text = "kinghyunwoo | STEALTH"
 Title.TextColor3 = PINK
-Title.TextSize = 17
+Title.TextSize = 15
 Title.Font = Enum.Font.GothamBold
 Title.TextXAlignment = Enum.TextXAlignment.Left
 Title.Parent = Header
@@ -212,9 +212,9 @@ local Close = makeButton(
 
 local Subtitle = Instance.new("TextLabel")
 Subtitle.Size = UDim2.new(1, -24, 0, 25)
-Subtitle.Position = UDim2.fromOffset(12, 54)
+Subtitle.Position = UDim2.fromOffset(14, 55)
 Subtitle.BackgroundTransparency = 1
-Subtitle.Text = "FULL STEALTH SYSTEM"
+Subtitle.Text = "FULL INVISIBILITY CONTROL"
 Subtitle.TextColor3 = WHITE
 Subtitle.TextSize = 14
 Subtitle.Font = Enum.Font.GothamBold
@@ -223,9 +223,9 @@ Subtitle.Parent = Main
 
 local Status = Instance.new("TextLabel")
 Status.Size = UDim2.new(1, -24, 0, 24)
-Status.Position = UDim2.fromOffset(12, 83)
+Status.Position = UDim2.fromOffset(14, 86)
 Status.BackgroundTransparency = 1
-Status.Text = "STATUS : VISIBLE"
+Status.Text = "STATUS : VISIBLE  |  LOCAL ONLY"
 Status.TextColor3 = PINK
 Status.TextSize = 13
 Status.Font = Enum.Font.Gotham
@@ -234,7 +234,7 @@ Status.Parent = Main
 
 local Toggle = Instance.new("TextButton")
 Toggle.Size = UDim2.new(1, -24, 0, 43)
-Toggle.Position = UDim2.fromOffset(12, 116)
+Toggle.Position = UDim2.fromOffset(12, 122)
 Toggle.BackgroundColor3 = PURPLE
 Toggle.BorderSizePixel = 0
 Toggle.Text = "STEALTH : OFF"
@@ -249,9 +249,9 @@ toggleCorner.Parent = Toggle
 
 local Footer = Instance.new("TextLabel")
 Footer.Size = UDim2.new(1, -24, 0, 18)
-Footer.Position = UDim2.fromOffset(12, 164)
+Footer.Position = UDim2.fromOffset(12, 173)
 Footer.BackgroundTransparency = 1
-Footer.Text = "NEON PURPLE + PINK EDITION"
+Footer.Text = "NEON PURPLE + PINK  •  MOBILE + PC"
 Footer.TextColor3 = Color3.fromRGB(180, 140, 200)
 Footer.TextSize = 10
 Footer.Font = Enum.Font.Gotham
@@ -261,7 +261,7 @@ local function refreshUI()
     if enabled then
         Toggle.Text = "STEALTH : ON"
         Toggle.BackgroundColor3 = PINK
-        Status.Text = "STATUS : INVISIBLE (LOCAL)"
+        Status.Text = "STATUS : INVISIBLE  |  LOCAL ONLY"
     else
         Toggle.Text = "STEALTH : OFF"
         Toggle.BackgroundColor3 = PURPLE
@@ -287,8 +287,8 @@ trackConnection(Minimize.Activated:Connect(function()
     Footer.Visible = not minimized
 
     Main.Size = minimized
-        and UDim2.fromOffset(285, 43)
-        or UDim2.fromOffset(285, 190)
+        and UDim2.fromOffset(300, 43)
+        or UDim2.fromOffset(300, 205)
 
     Minimize.Text = minimized and "+" or "ㅡ"
 end))
