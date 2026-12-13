@@ -8,7 +8,6 @@ import android.content.IntentFilter
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
@@ -19,21 +18,19 @@ class MainActivity : Activity() {
     private val projectionRequest = 4102
     private var receiverRegistered = false
 
-    private val windowReceiver = object : BroadcastReceiver() {
+    private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != ScreenCaptureService.ACTION_WINDOW) return
             if (!intent.getBooleanExtra(ScreenCaptureService.EXTRA_FOUND, false)) {
-                status.text = "게임 창을 아직 찾지 못했습니다.\n게임 화면이 보이도록 해주세요."
+                status.text = "게임 창 탐색 중…\n화면 전체를 계속 확인하고 있습니다."
                 return
             }
-            val left = intent.getIntExtra(ScreenCaptureService.EXTRA_LEFT, 0)
-            val top = intent.getIntExtra(ScreenCaptureService.EXTRA_TOP, 0)
-            val right = intent.getIntExtra(ScreenCaptureService.EXTRA_RIGHT, 0)
-            val bottom = intent.getIntExtra(ScreenCaptureService.EXTRA_BOTTOM, 0)
+            val l = intent.getIntExtra(ScreenCaptureService.EXTRA_LEFT, 0)
+            val t = intent.getIntExtra(ScreenCaptureService.EXTRA_TOP, 0)
+            val r = intent.getIntExtra(ScreenCaptureService.EXTRA_RIGHT, 0)
+            val b = intent.getIntExtra(ScreenCaptureService.EXTRA_BOTTOM, 0)
             val confidence = intent.getFloatExtra(ScreenCaptureService.EXTRA_CONFIDENCE, 0f)
-            status.text = "게임 창 발견!\n위치: ($left, $top) ~ ($right, $bottom)\n" +
-                "크기: ${right - left} × ${bottom - top}\n탐색 신뢰도: ${(confidence * 100).toInt()}%\n" +
-                "현재는 창 탐색만 하며 자동 터치는 하지 않습니다."
+            status.text = "게임 창 발견\n위치: ($l, $t) ~ ($r, $b)\n크기: ${r-l} × ${b-t}\n신뢰도: ${(confidence*100).toInt()}%\n\n게임 조작 기능은 없습니다."
         }
     }
 
@@ -45,35 +42,33 @@ class MainActivity : Activity() {
             setPadding(28, 32, 28, 32)
             setBackgroundColor(0xFF170D24.toInt())
         }
-        val title = TextView(this).apply {
-            text = "KINGHYUNWOO\nINFINITE STAIRS"
-            textSize = 25f
+        root.addView(TextView(this).apply {
+            text = "KINGHYUNWOO\nSCREEN RECOGNITION"
+            textSize = 23f
             gravity = Gravity.CENTER
             setTextColor(0xFFFF65D4.toInt())
-        }
+        })
         status = TextView(this).apply {
-            text = "화면 캡처 권한을 허용하면 게임 창을 탐색합니다.\n창 위치와 크기를 자동으로 찾아 표시합니다."
+            text = "화면 캡처를 허용하면 게임 창을 자동 탐색합니다.\n게임 창의 위치와 크기가 바뀌어도 계속 탐색합니다."
             textSize = 15f
             gravity = Gravity.CENTER
             setTextColor(0xFFFFFFFF.toInt())
             setPadding(0, 28, 0, 28)
         }
-        fun button(label: String, action: () -> Unit) = Button(this).apply {
-            text = label
-            setOnClickListener { action() }
-        }
-        root.addView(title)
         root.addView(status)
-        root.addView(button("접근성 서비스 설정") {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        root.addView(Button(this).apply {
+            text = "게임 창 탐색 시작"
+            setOnClickListener {
+                val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                startActivityForResult(manager.createScreenCaptureIntent(), projectionRequest)
+            }
         })
-        root.addView(button("게임 창 탐색 시작") {
-            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            startActivityForResult(manager.createScreenCaptureIntent(), projectionRequest)
-        })
-        root.addView(button("탐색 정지") {
-            stopService(Intent(this, ScreenCaptureService::class.java))
-            status.text = "탐색 정지됨"
+        root.addView(Button(this).apply {
+            text = "탐색 정지"
+            setOnClickListener {
+                stopService(Intent(this@MainActivity, ScreenCaptureService::class.java))
+                status.text = "탐색 정지됨"
+            }
         })
         setContentView(root)
     }
@@ -82,21 +77,21 @@ class MainActivity : Activity() {
         super.onStart()
         if (!receiverRegistered) {
             val filter = IntentFilter(ScreenCaptureService.ACTION_WINDOW)
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(windowReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            else @Suppress("DEPRECATION") registerReceiver(windowReceiver, filter)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            else @Suppress("DEPRECATION") registerReceiver(receiver, filter)
             receiverRegistered = true
         }
     }
 
     override fun onStop() {
         if (receiverRegistered) {
-            unregisterReceiver(windowReceiver)
+            unregisterReceiver(receiver)
             receiverRegistered = false
         }
         super.onStop()
     }
 
-    @Deprecated("Deprecated by Android, retained for broad device compatibility")
+    @Deprecated("Deprecated by Android, retained for compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == projectionRequest && resultCode == RESULT_OK && data != null) {
@@ -105,7 +100,7 @@ class MainActivity : Activity() {
                 putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
             }
             startForegroundService(service)
-            status.text = "화면 탐색 실행 중\n게임 창을 화면 어디에 두어도 탐색합니다."
+            status.text = "게임 창 탐색 실행 중…"
         } else if (requestCode == projectionRequest) {
             status.text = "화면 캡처 권한이 취소되었습니다."
         }
