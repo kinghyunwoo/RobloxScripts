@@ -24,6 +24,7 @@ import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
+import kotlin.math.max
 
 class ScreenCaptureService : Service() {
     private var projection: MediaProjection? = null
@@ -37,10 +38,11 @@ class ScreenCaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
+        if (projection != null) return START_NOT_STICKY
         createChannel()
         val notification = Notification.Builder(this, CHANNEL)
             .setContentTitle("Infinite Stairs 게임 창 탐색 중")
-            .setContentText("화면 어디에 있는지 찾고 있습니다. 자동 터치는 꺼져 있습니다.")
+            .setContentText("저메모리 화면 분석 중 · 자동 터치 꺼짐")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -50,7 +52,6 @@ class ScreenCaptureService : Service() {
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
         if (data == null) { stopSelf(); return START_NOT_STICKY }
-
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projection = manager.getMediaProjection(resultCode, data)
         startCapture()
@@ -63,22 +64,22 @@ class ScreenCaptureService : Service() {
         (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
         val width = metrics.widthPixels
         val height = metrics.heightPixels
-        val density = metrics.densityDpi
-
         worker = HandlerThread("stairs-window-detection").also { it.start() }
         handler = Handler(worker!!.looper)
+
+        // Keep only the latest frame; two buffers are enough for the detector.
         reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopSelf() }
         }, handler)
         display = projection?.createVirtualDisplay(
-            "InfiniteStairsCapture", width, height, density,
+            "InfiniteStairsCapture", width, height, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader!!.surface, null, handler
         )
         reader?.setOnImageAvailableListener({ source ->
             val now = System.currentTimeMillis()
-            if (now - lastScanAt < 700L) {
+            if (now - lastScanAt < 900L) {
                 source.acquireLatestImage()?.close()
                 return@setOnImageAvailableListener
             }
@@ -87,17 +88,16 @@ class ScreenCaptureService : Service() {
             try {
                 val found = GameWindowDetector.detect(image)
                 if (found == null) {
-                    if (now - lastBroadcastAt >= 1800L) {
-                        sendBroadcast(Intent(ACTION_WINDOW).setPackage(packageName)
-                            .putExtra(EXTRA_FOUND, false))
+                    if (now - lastBroadcastAt >= 2200L) {
+                        sendBroadcast(Intent(ACTION_WINDOW).setPackage(packageName).putExtra(EXTRA_FOUND, false))
                         lastBroadcastAt = now
                         lastBounds = null
                     }
                 } else {
                     val rect = found.bounds
                     val signature = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
-                    if (signature != lastBounds || now - lastBroadcastAt >= 1800L) {
-                        val previewBytes = createPreviewJpeg(image, rect)
+                    if (signature != lastBounds || now - lastBroadcastAt >= 2200L) {
+                        val previewBytes = createSmallPreviewJpeg(image, rect)
                         sendBroadcast(Intent(ACTION_WINDOW).setPackage(packageName)
                             .putExtra(EXTRA_FOUND, true)
                             .putExtra(EXTRA_LEFT, rect.left)
@@ -110,13 +110,16 @@ class ScreenCaptureService : Service() {
                         lastBounds = signature
                     }
                 }
+            } catch (_: OutOfMemoryError) {
+                // Skip this frame instead of terminating the capture service.
             } finally {
                 image.close()
             }
         }, handler)
     }
 
-    private fun createPreviewJpeg(image: Image, bounds: android.graphics.Rect): ByteArray? {
+    // Sample directly from Image into a thumbnail. Never allocate a full-size crop bitmap.
+    private fun createSmallPreviewJpeg(image: Image, bounds: android.graphics.Rect): ByteArray? {
         val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
@@ -127,31 +130,37 @@ class ScreenCaptureService : Service() {
         val bottom = bounds.bottom.coerceIn(top + 1, image.height)
         val cropWidth = right - left
         val cropHeight = bottom - top
-        val pixels = IntArray(cropWidth * cropHeight)
+        val scale = max(1, max(
+            (cropWidth + PREVIEW_MAX_WIDTH - 1) / PREVIEW_MAX_WIDTH,
+            (cropHeight + PREVIEW_MAX_HEIGHT - 1) / PREVIEW_MAX_HEIGHT
+        ))
+        val outW = max(1, cropWidth / scale)
+        val outH = max(1, cropHeight / scale)
+        val pixels = IntArray(outW * outH)
 
-        for (y in 0 until cropHeight) {
-            for (x in 0 until cropWidth) {
-                val offset = (top + y) * rowStride + (left + x) * pixelStride
+        for (y in 0 until outH) {
+            val sourceY = top + (y * scale).coerceAtMost(cropHeight - 1)
+            for (x in 0 until outW) {
+                val sourceX = left + (x * scale).coerceAtMost(cropWidth - 1)
+                val offset = sourceY * rowStride + sourceX * pixelStride
                 val red = buffer.get(offset).toInt() and 0xFF
                 val green = buffer.get(offset + 1).toInt() and 0xFF
                 val blue = buffer.get(offset + 2).toInt() and 0xFF
-                val alpha = if (pixelStride >= 4) buffer.get(offset + 3).toInt() and 0xFF else 255
-                pixels[y * cropWidth + x] = Color.argb(alpha, red, green, blue)
+                pixels[y * outW + x] = Color.rgb(red, green, blue)
             }
         }
 
-        val bitmap = Bitmap.createBitmap(pixels, cropWidth, cropHeight, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.RGB_565)
+        pixels.fill(0)
         val canvas = Canvas(bitmap)
         val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(255, 55, 205)
             style = Paint.Style.STROKE
-            strokeWidth = (cropWidth.coerceAtMost(cropHeight) * 0.012f).coerceAtLeast(4f)
+            strokeWidth = 3f
         }
-        val half = border.strokeWidth / 2f
-        canvas.drawRect(half, half, cropWidth - half, cropHeight - half, border)
-
-        val output = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 78, output)
+        canvas.drawRect(2f, 2f, outW - 2f, outH - 2f, border)
+        val output = ByteArrayOutputStream(48 * 1024)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 65, output)
         bitmap.recycle()
         return output.toByteArray()
     }
@@ -169,6 +178,11 @@ class ScreenCaptureService : Service() {
         reader?.close()
         projection?.stop()
         worker?.quitSafely()
+        display = null
+        reader = null
+        projection = null
+        worker = null
+        handler = null
         super.onDestroy()
     }
 
@@ -185,6 +199,8 @@ class ScreenCaptureService : Service() {
         const val EXTRA_BOTTOM = "bottom"
         const val EXTRA_CONFIDENCE = "confidence"
         const val EXTRA_PREVIEW_JPEG = "preview_jpeg"
+        private const val PREVIEW_MAX_WIDTH = 360
+        private const val PREVIEW_MAX_HEIGHT = 640
         private const val CHANNEL = "stairs_capture"
     }
 }
