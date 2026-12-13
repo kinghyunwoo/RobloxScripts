@@ -61,6 +61,9 @@ class ScreenCaptureService : Service() {
         worker = HandlerThread("stairs-frame-analysis").also { it.start() }
         handler = Handler(worker!!.looper)
         reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        projection?.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() { stopSelf() }
+        }, handler)
         display = projection?.createVirtualDisplay(
             "InfiniteStairsCapture", width, height, density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
