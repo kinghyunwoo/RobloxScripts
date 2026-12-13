@@ -21,6 +21,7 @@ class GameWindowAccessibilityService : AccessibilityService() {
     private var border: BorderView? = null
     private var borderParams: WindowManager.LayoutParams? = null
     private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("recognition_settings", MODE_PRIVATE) }
 
     private val poll = object : Runnable {
         override fun run() {
@@ -52,6 +53,10 @@ class GameWindowAccessibilityService : AccessibilityService() {
 
     private fun scanWindows() {
         if (!::windowManager.isInitialized) return
+        if (!prefs.getBoolean("enabled", true)) {
+            hideBorder()
+            return
+        }
 
         val metrics = resources.displayMetrics
         val screenArea = metrics.widthPixels.toLong() * metrics.heightPixels.toLong()
