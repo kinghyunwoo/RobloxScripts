@@ -14,6 +14,8 @@ import android.widget.TextView
 
 class MainActivity : Activity() {
     private lateinit var status: TextView
+    private lateinit var recognitionButton: Button
+    private val prefs by lazy { getSharedPreferences("recognition_settings", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,7 +35,6 @@ class MainActivity : Activity() {
         })
 
         status = TextView(this).apply {
-            text = "이 버전은 화면 색상을 추측하지 않습니다.\nAndroid 접근성에서 실제 앱 창의 경계 좌표를 읽어 빨간 테두리를 표시합니다."
             textSize = 15f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -53,11 +54,18 @@ class MainActivity : Activity() {
         })
 
         root.addView(Button(this).apply {
-            text = "2. 접근성 게임 창 인식 켜기"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
+            text = "2. 접근성 게임 창 인식 설정"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         })
+
+        recognitionButton = Button(this).apply {
+            setOnClickListener {
+                val enabled = !prefs.getBoolean("enabled", true)
+                prefs.edit().putBoolean("enabled", enabled).apply()
+                updateStatus()
+            }
+        }
+        root.addView(recognitionButton)
 
         root.addView(Button(this).apply {
             text = "권한 상태 새로고침"
@@ -65,7 +73,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "사용 방법\n① 표시 권한 허용\n② 접근성 설정에서 KINGHYUNWOO 게임 창 인식 켜기\n③ 게임을 작은 창으로 띄우면 실제 창 경계에 빨간 테두리가 표시됩니다.\n\n자동 터치 기능은 없습니다."
+            text = "사용 방법\n① 표시 권한 허용\n② 접근성 설정에서 KINGHYUNWOO 게임 창 인식 켜기\n③ 아래 인식 ON/OFF 버튼으로 빨간 테두리를 켜고 끌 수 있습니다.\n\nOFF 상태에서는 창 탐색과 테두리 표시를 중지합니다. 자동 터치 기능은 없습니다."
             textSize = 14f
             setTextColor(Color.LTGRAY)
             setPadding(0, 24, 0, 0)
@@ -82,7 +90,12 @@ class MainActivity : Activity() {
 
     private fun updateStatus() {
         val overlayAllowed = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this)
-        status.text = "다른 앱 위 표시: " + if (overlayAllowed) "허용됨" else "허용 필요"
-        status.append("\n접근성 서비스: Android 접근성 설정에서 직접 확인")
+        val enabled = prefs.getBoolean("enabled", true)
+        status.text = "인식 상태: " + if (enabled) "ON" else "OFF"
+        status.append("\n다른 앱 위 표시: " + if (overlayAllowed) "허용됨" else "허용 필요")
+        status.append("\n접근성 서비스: Android 접근성 설정에서 확인")
+        if (::recognitionButton.isInitialized) {
+            recognitionButton.text = if (enabled) "화면 인식 끄기 (OFF)" else "화면 인식 켜기 (ON)"
+        }
     }
 }
