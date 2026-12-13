@@ -6,14 +6,13 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -22,9 +21,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
-import java.io.ByteArrayOutputStream
-import kotlin.math.max
 
 class ScreenCaptureService : Service() {
     private var projection: MediaProjection? = null
@@ -32,9 +31,12 @@ class ScreenCaptureService : Service() {
     private var reader: ImageReader? = null
     private var worker: HandlerThread? = null
     private var handler: Handler? = null
+    private var overlay: DetectionBorderView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
     private var lastScanAt = 0L
     private var lastBroadcastAt = 0L
     private var lastBounds: String? = null
+    private var windowManager: WindowManager? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
@@ -42,7 +44,7 @@ class ScreenCaptureService : Service() {
         createChannel()
         val notification = Notification.Builder(this, CHANNEL)
             .setContentTitle("Infinite Stairs 게임 창 탐색 중")
-            .setContentText("저메모리 화면 분석 중 · 자동 터치 꺼짐")
+            .setContentText("화면 인식 중 · 빨간 테두리 표시 · 자동 터치 꺼짐")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -54,6 +56,7 @@ class ScreenCaptureService : Service() {
         if (data == null) { stopSelf(); return START_NOT_STICKY }
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projection = manager.getMediaProjection(resultCode, data)
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         startCapture()
         return START_NOT_STICKY
     }
@@ -67,7 +70,6 @@ class ScreenCaptureService : Service() {
         worker = HandlerThread("stairs-window-detection").also { it.start() }
         handler = Handler(worker!!.looper)
 
-        // Keep only the latest frame; two buffers are enough for the detector.
         reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopSelf() }
@@ -88,81 +90,98 @@ class ScreenCaptureService : Service() {
             try {
                 val found = GameWindowDetector.detect(image)
                 if (found == null) {
-                    if (now - lastBroadcastAt >= 2200L) {
+                    hideBorder()
+                    if (now - lastBroadcastAt >= 1500L) {
                         sendBroadcast(Intent(ACTION_WINDOW).setPackage(packageName).putExtra(EXTRA_FOUND, false))
                         lastBroadcastAt = now
                         lastBounds = null
                     }
                 } else {
                     val rect = found.bounds
+                    showOrMoveBorder(rect)
                     val signature = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
                     if (signature != lastBounds || now - lastBroadcastAt >= 2200L) {
-                        val previewBytes = createSmallPreviewJpeg(image, rect)
                         sendBroadcast(Intent(ACTION_WINDOW).setPackage(packageName)
                             .putExtra(EXTRA_FOUND, true)
                             .putExtra(EXTRA_LEFT, rect.left)
                             .putExtra(EXTRA_TOP, rect.top)
                             .putExtra(EXTRA_RIGHT, rect.right)
                             .putExtra(EXTRA_BOTTOM, rect.bottom)
-                            .putExtra(EXTRA_CONFIDENCE, found.confidence)
-                            .putExtra(EXTRA_PREVIEW_JPEG, previewBytes))
+                            .putExtra(EXTRA_CONFIDENCE, found.confidence))
                         lastBroadcastAt = now
                         lastBounds = signature
                     }
                 }
             } catch (_: OutOfMemoryError) {
-                // Skip this frame instead of terminating the capture service.
+                // Skip this frame; never build a preview bitmap.
             } finally {
                 image.close()
             }
         }, handler)
     }
 
-    // Sample directly from Image into a thumbnail. Never allocate a full-size crop bitmap.
-    private fun createSmallPreviewJpeg(image: Image, bounds: android.graphics.Rect): ByteArray? {
-        val plane = image.planes.firstOrNull() ?: return null
-        val buffer = plane.buffer
-        val pixelStride = plane.pixelStride
-        val rowStride = plane.rowStride
-        val left = bounds.left.coerceIn(0, image.width - 1)
-        val top = bounds.top.coerceIn(0, image.height - 1)
-        val right = bounds.right.coerceIn(left + 1, image.width)
-        val bottom = bounds.bottom.coerceIn(top + 1, image.height)
-        val cropWidth = right - left
-        val cropHeight = bottom - top
-        val scale = max(1, max(
-            (cropWidth + PREVIEW_MAX_WIDTH - 1) / PREVIEW_MAX_WIDTH,
-            (cropHeight + PREVIEW_MAX_HEIGHT - 1) / PREVIEW_MAX_HEIGHT
-        ))
-        val outW = max(1, cropWidth / scale)
-        val outH = max(1, cropHeight / scale)
-        val pixels = IntArray(outW * outH)
-
-        for (y in 0 until outH) {
-            val sourceY = top + (y * scale).coerceAtMost(cropHeight - 1)
-            for (x in 0 until outW) {
-                val sourceX = left + (x * scale).coerceAtMost(cropWidth - 1)
-                val offset = sourceY * rowStride + sourceX * pixelStride
-                val red = buffer.get(offset).toInt() and 0xFF
-                val green = buffer.get(offset + 1).toInt() and 0xFF
-                val blue = buffer.get(offset + 2).toInt() and 0xFF
-                pixels[y * outW + x] = Color.rgb(red, green, blue)
+    private fun showOrMoveBorder(rect: Rect) {
+        val wm = windowManager ?: return
+        if (Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(this)) return
+        val width = (rect.right - rect.left).coerceAtLeast(1)
+        val height = (rect.bottom - rect.top).coerceAtLeast(1)
+        if (overlay == null) {
+            val view = DetectionBorderView(this)
+            val params = WindowManager.LayoutParams(
+                width, height,
+                if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = rect.left
+                y = rect.top
             }
+            try {
+                wm.addView(view, params)
+                overlay = view
+                overlayParams = params
+            } catch (_: Exception) {
+                overlay = null
+                overlayParams = null
+            }
+        } else {
+            val view = overlay ?: return
+            val params = overlayParams ?: return
+            if (params.x != rect.left || params.y != rect.top ||
+                params.width != width || params.height != height) {
+                params.x = rect.left
+                params.y = rect.top
+                params.width = width
+                params.height = height
+                try { wm.updateViewLayout(view, params) } catch (_: Exception) { }
+            }
+            view.invalidate()
         }
+    }
 
-        val bitmap = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.RGB_565)
-        pixels.fill(0)
-        val canvas = Canvas(bitmap)
-        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(255, 55, 205)
+    private fun hideBorder() {
+        val view = overlay ?: return
+        try { windowManager?.removeView(view) } catch (_: Exception) { }
+        overlay = null
+        overlayParams = null
+    }
+
+    private class DetectionBorderView(context: Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.RED
             style = Paint.Style.STROKE
-            strokeWidth = 3f
+            strokeWidth = 7f * resources.displayMetrics.density
         }
-        canvas.drawRect(2f, 2f, outW - 2f, outH - 2f, border)
-        val output = ByteArrayOutputStream(48 * 1024)
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 65, output)
-        bitmap.recycle()
-        return output.toByteArray()
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val inset = paint.strokeWidth / 2f
+            canvas.drawRect(inset, inset, width - inset, height - inset, paint)
+        }
     }
 
     private fun createChannel() {
@@ -173,6 +192,7 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        hideBorder()
         reader?.setOnImageAvailableListener(null, null)
         display?.release()
         reader?.close()
@@ -183,6 +203,7 @@ class ScreenCaptureService : Service() {
         projection = null
         worker = null
         handler = null
+        windowManager = null
         super.onDestroy()
     }
 
@@ -198,9 +219,6 @@ class ScreenCaptureService : Service() {
         const val EXTRA_RIGHT = "right"
         const val EXTRA_BOTTOM = "bottom"
         const val EXTRA_CONFIDENCE = "confidence"
-        const val EXTRA_PREVIEW_JPEG = "preview_jpeg"
-        private const val PREVIEW_MAX_WIDTH = 360
-        private const val PREVIEW_MAX_HEIGHT = 640
         private const val CHANNEL = "stairs_capture"
     }
 }
