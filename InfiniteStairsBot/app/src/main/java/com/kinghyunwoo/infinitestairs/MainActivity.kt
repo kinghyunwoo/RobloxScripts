@@ -23,6 +23,7 @@ class MainActivity : Activity() {
     private lateinit var previewCaption: TextView
     private val projectionRequest = 4102
     private var receiverRegistered = false
+    private var currentPreview: android.graphics.Bitmap? = null
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -30,6 +31,8 @@ class MainActivity : Activity() {
             if (!intent.getBooleanExtra(ScreenCaptureService.EXTRA_FOUND, false)) {
                 status.text = "게임 창 탐색 중…\n화면 전체를 계속 확인하고 있습니다."
                 preview.setImageDrawable(null)
+                currentPreview?.recycle()
+                currentPreview = null
                 previewCaption.text = "아직 인식한 게임 화면이 없습니다."
                 return
             }
@@ -43,7 +46,10 @@ class MainActivity : Activity() {
             if (jpeg != null && jpeg.isNotEmpty()) {
                 val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                 if (bitmap != null) {
+                    val old = currentPreview
+                    currentPreview = bitmap
                     preview.setImageBitmap(bitmap)
+                    if (old != null && old !== bitmap && !old.isRecycled) old.recycle()
                     previewCaption.text = "인식된 영역 미리보기 · 분홍 테두리 안쪽이 검출 영역"
                 }
             }
@@ -87,6 +93,8 @@ class MainActivity : Activity() {
                 stopService(Intent(this@MainActivity, ScreenCaptureService::class.java))
                 status.text = "탐색 정지됨"
                 preview.setImageDrawable(null)
+                currentPreview?.recycle()
+                currentPreview = null
                 previewCaption.text = "탐색을 시작하면 인식 화면이 여기에 표시됩니다."
             }
         })
@@ -116,6 +124,13 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF170D24.toInt())
         }
         setContentView(scroll)
+    }
+
+    override fun onDestroy() {
+        preview.setImageDrawable(null)
+        currentPreview?.recycle()
+        currentPreview = null
+        super.onDestroy()
     }
 
     override fun onStart() {
