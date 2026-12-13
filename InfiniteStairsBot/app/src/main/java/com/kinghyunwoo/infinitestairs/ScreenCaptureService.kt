@@ -18,7 +18,6 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.WindowManager
-import java.util.concurrent.atomic.AtomicLong
 
 class ScreenCaptureService : Service() {
     private var projection: MediaProjection? = null
@@ -26,14 +25,16 @@ class ScreenCaptureService : Service() {
     private var reader: ImageReader? = null
     private var worker: HandlerThread? = null
     private var handler: Handler? = null
-    private val lastAction = AtomicLong(0L)
+    private var lastScanAt = 0L
+    private var lastBroadcastAt = 0L
+    private var lastBounds: String? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
         createChannel()
         val notification = Notification.Builder(this, CHANNEL)
-            .setContentTitle("Infinite Stairs 분석 중")
-            .setContentText("화면을 분석하고 있습니다. 알림에서 앱을 정지할 수 있습니다.")
+            .setContentTitle("Infinite Stairs 게임 창 탐색 중")
+            .setContentText("화면 어디에 있는지 찾고 있습니다. 자동 터치는 아직 꺼져 있습니다.")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -58,7 +59,7 @@ class ScreenCaptureService : Service() {
         val height = metrics.heightPixels
         val density = metrics.densityDpi
 
-        worker = HandlerThread("stairs-frame-analysis").also { it.start() }
+        worker = HandlerThread("stairs-window-detection").also { it.start() }
         handler = Handler(worker!!.looper)
         reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         projection?.registerCallback(object : MediaProjection.Callback() {
@@ -70,13 +71,37 @@ class ScreenCaptureService : Service() {
             reader!!.surface, null, handler
         )
         reader?.setOnImageAvailableListener({ source ->
+            val now = System.currentTimeMillis()
+            if (now - lastScanAt < 700L) {
+                val stale = source.acquireLatestImage()
+                stale?.close()
+                return@setOnImageAvailableListener
+            }
+            lastScanAt = now
             val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
-                val direction = ScreenAnalyzer.detect(image)
-                val now = System.currentTimeMillis()
-                if (direction != null && now - lastAction.get() >= 500L) {
-                    lastAction.set(now)
-                    sendBroadcast(Intent(ACTION_TAP).setPackage(packageName).putExtra(EXTRA_DIRECTION, direction))
+                val found = GameWindowDetector.detect(image)
+                if (found == null) {
+                    if (now - lastBroadcastAt >= 1800L) {
+                        sendBroadcast(Intent(ACTION_WINDOW).setPackage(packageName)
+                            .putExtra(EXTRA_FOUND, false))
+                        lastBroadcastAt = now
+                        lastBounds = null
+                    }
+                } else {
+                    val rect = found.bounds
+                    val signature = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
+                    if (signature != lastBounds || now - lastBroadcastAt >= 1800L) {
+                        sendBroadcast(Intent(ACTION_WINDOW).setPackage(packageName)
+                            .putExtra(EXTRA_FOUND, true)
+                            .putExtra(EXTRA_LEFT, rect.left)
+                            .putExtra(EXTRA_TOP, rect.top)
+                            .putExtra(EXTRA_RIGHT, rect.right)
+                            .putExtra(EXTRA_BOTTOM, rect.bottom)
+                            .putExtra(EXTRA_CONFIDENCE, found.confidence))
+                        lastBroadcastAt = now
+                        lastBounds = signature
+                    }
                 }
             } finally {
                 image.close()
@@ -86,7 +111,7 @@ class ScreenCaptureService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
-            val channel = NotificationChannel(CHANNEL, "계단 자동 분석", NotificationManager.IMPORTANCE_LOW)
+            val channel = NotificationChannel(CHANNEL, "계단 화면 탐색", NotificationManager.IMPORTANCE_LOW)
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
         }
     }
@@ -105,8 +130,13 @@ class ScreenCaptureService : Service() {
     companion object {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
-        const val EXTRA_DIRECTION = "direction"
-        const val ACTION_TAP = "com.kinghyunwoo.infinitestairs.ACTION_TAP"
+        const val ACTION_WINDOW = "com.kinghyunwoo.infinitestairs.ACTION_WINDOW"
+        const val EXTRA_FOUND = "found"
+        const val EXTRA_LEFT = "left"
+        const val EXTRA_TOP = "top"
+        const val EXTRA_RIGHT = "right"
+        const val EXTRA_BOTTOM = "bottom"
+        const val EXTRA_CONFIDENCE = "confidence"
         private const val CHANNEL = "stairs_capture"
     }
 }
