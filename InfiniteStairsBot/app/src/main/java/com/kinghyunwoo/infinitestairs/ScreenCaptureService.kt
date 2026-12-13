@@ -6,9 +6,14 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -18,6 +23,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import java.io.ByteArrayOutputStream
 
 class ScreenCaptureService : Service() {
     private var projection: MediaProjection? = null
@@ -34,7 +40,7 @@ class ScreenCaptureService : Service() {
         createChannel()
         val notification = Notification.Builder(this, CHANNEL)
             .setContentTitle("Infinite Stairs 게임 창 탐색 중")
-            .setContentText("화면 어디에 있는지 찾고 있습니다. 자동 터치는 아직 꺼져 있습니다.")
+            .setContentText("화면 어디에 있는지 찾고 있습니다. 자동 터치는 꺼져 있습니다.")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -73,8 +79,7 @@ class ScreenCaptureService : Service() {
         reader?.setOnImageAvailableListener({ source ->
             val now = System.currentTimeMillis()
             if (now - lastScanAt < 700L) {
-                val stale = source.acquireLatestImage()
-                stale?.close()
+                source.acquireLatestImage()?.close()
                 return@setOnImageAvailableListener
             }
             lastScanAt = now
@@ -92,13 +97,15 @@ class ScreenCaptureService : Service() {
                     val rect = found.bounds
                     val signature = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
                     if (signature != lastBounds || now - lastBroadcastAt >= 1800L) {
+                        val previewBytes = createPreviewJpeg(image, rect)
                         sendBroadcast(Intent(ACTION_WINDOW).setPackage(packageName)
                             .putExtra(EXTRA_FOUND, true)
                             .putExtra(EXTRA_LEFT, rect.left)
                             .putExtra(EXTRA_TOP, rect.top)
                             .putExtra(EXTRA_RIGHT, rect.right)
                             .putExtra(EXTRA_BOTTOM, rect.bottom)
-                            .putExtra(EXTRA_CONFIDENCE, found.confidence))
+                            .putExtra(EXTRA_CONFIDENCE, found.confidence)
+                            .putExtra(EXTRA_PREVIEW_JPEG, previewBytes))
                         lastBroadcastAt = now
                         lastBounds = signature
                     }
@@ -107,6 +114,46 @@ class ScreenCaptureService : Service() {
                 image.close()
             }
         }, handler)
+    }
+
+    private fun createPreviewJpeg(image: Image, bounds: android.graphics.Rect): ByteArray? {
+        val plane = image.planes.firstOrNull() ?: return null
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val left = bounds.left.coerceIn(0, image.width - 1)
+        val top = bounds.top.coerceIn(0, image.height - 1)
+        val right = bounds.right.coerceIn(left + 1, image.width)
+        val bottom = bounds.bottom.coerceIn(top + 1, image.height)
+        val cropWidth = right - left
+        val cropHeight = bottom - top
+        val pixels = IntArray(cropWidth * cropHeight)
+
+        for (y in 0 until cropHeight) {
+            for (x in 0 until cropWidth) {
+                val offset = (top + y) * rowStride + (left + x) * pixelStride
+                val red = buffer.get(offset).toInt() and 0xFF
+                val green = buffer.get(offset + 1).toInt() and 0xFF
+                val blue = buffer.get(offset + 2).toInt() and 0xFF
+                val alpha = if (pixelStride >= 4) buffer.get(offset + 3).toInt() and 0xFF else 255
+                pixels[y * cropWidth + x] = Color.argb(alpha, red, green, blue)
+            }
+        }
+
+        val bitmap = Bitmap.createBitmap(pixels, cropWidth, cropHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(255, 55, 205)
+            style = Paint.Style.STROKE
+            strokeWidth = (cropWidth.coerceAtMost(cropHeight) * 0.012f).coerceAtLeast(4f)
+        }
+        val half = border.strokeWidth / 2f
+        canvas.drawRect(half, half, cropWidth - half, cropHeight - half, border)
+
+        val output = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 78, output)
+        bitmap.recycle()
+        return output.toByteArray()
     }
 
     private fun createChannel() {
@@ -137,6 +184,7 @@ class ScreenCaptureService : Service() {
         const val EXTRA_RIGHT = "right"
         const val EXTRA_BOTTOM = "bottom"
         const val EXTRA_CONFIDENCE = "confidence"
+        const val EXTRA_PREVIEW_JPEG = "preview_jpeg"
         private const val CHANNEL = "stairs_capture"
     }
 }
