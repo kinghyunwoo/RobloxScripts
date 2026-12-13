@@ -1,1 +1,4 @@
-<resources><string name="app_name">KINGHYUNWOO INFINITE STAIRS</string><string name="accessibility_description">Allows the app to send the left and right game taps when automatic mode is enabled.</string></resources>
+<resources>
+    <string name="app_name">KINGHYUNWOO 화면 인식</string>
+    <string name="accessibility_description">다른 앱의 실제 창 경계 위치를 읽어 화면에 테두리로 표시합니다. 터치나 입력은 수행하지 않습니다.</string>
+</resources>
